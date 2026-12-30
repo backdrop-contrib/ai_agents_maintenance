@@ -1,0 +1,6 @@
+name = AI Maintenance Test Provider
+description = Provides a deterministic model for AI Maintenance workflow tests.
+type = module
+backdrop = 1.x
+hidden = TRUE
+dependencies[] = ai_agent_test

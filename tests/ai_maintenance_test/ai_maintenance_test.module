@@ -1,0 +1,26 @@
+<?php
+
+/**
+ * @file
+ * Registers a deterministic provider for AI Maintenance tests.
+ */
+
+/**
+ * Implements hook_autoload_info().
+ */
+function ai_maintenance_test_autoload_info() {
+  return ['AIMaintenanceTestAdapter' => 'AIMaintenanceTestAdapter.php'];
+}
+
+/**
+ * Implements hook_ai_provider_info().
+ */
+function ai_maintenance_test_ai_provider_info() {
+  return [
+    'maintenance_test' => [
+      'label' => t('Maintenance Test Provider'),
+      'description' => t('Stages a deterministic proposal for test coverage.'),
+      'class' => 'AIMaintenanceTestAdapter',
+    ],
+  ];
+}

@@ -1,0 +1,147 @@
+<?php
+
+/**
+ * Tests the scheduled audit proposal and maintenance approval boundaries.
+ */
+class AIMaintenanceAuditWorkflowTest extends BackdropWebTestCase {
+
+  public function setUp() {
+    parent::setUp(['ai', 'ai_tools', 'ai_agents', 'ai_agents_maintenance', 'ai_content_audit', 'draft_workflow', 'ai_agent_test', 'ai_maintenance_test']);
+    module_load_include('inc', 'ai_content_audit', 'includes/ai_content_audit.scanner');
+  }
+
+  /**
+   * A cron job can stage an edit without changing what readers see.
+   */
+  public function testScheduledAuditDraft() {
+    $this->backdropCreateContentType(['type' => 'audit_page', 'name' => 'Audit page']);
+    config_set('node.type.audit_page', 'settings.draft_workflow_enabled', TRUE);
+    $node = $this->backdropCreateNode(['type' => 'audit_page', 'status' => NODE_PUBLISHED]);
+    $node = node_load($node->nid, NULL, TRUE);
+    $body = $node->body;
+    config('ai_content_audit.settings')
+      ->set('bundle_filter_mode', 'include')
+      ->set('excluded_bundles', ['audit_page' => 'audit_page'])
+      ->save();
+
+    $run = ai_content_audit_start_run();
+    $progress = ai_content_audit_process_batch($run, 10);
+    $this->assertTrue($progress['finalized']);
+
+    config_set('ai.settings', 'providers', ['maintenance_test' => ['enabled' => 1]]);
+    ai_agents_save_agents([
+      'audit_drafter' => [
+        'label' => 'Audit drafter',
+        'model' => 'maintenance_test/gpt-4o-mini',
+        'max_loops' => 4,
+        'tools' => ['audit_list_findings', 'audit_get_node_content', 'audit_propose_edit'],
+      ],
+    ]);
+    $account = $this->backdropCreateUser(['access content', 'propose ai content audit drafts', 'create draft revisions', 'edit any audit_page content']);
+    $this->assertTrue((bool) $account);
+    $this->assertFalse(user_access('administer ai content audit', $account), 'The service account cannot approve audit proposals.');
+    $this->assertFalse(user_access('activate draft revisions', $account), 'The service account cannot activate drafts.');
+    config('ai_agents_maintenance.settings')
+      ->set('cron_enabled', TRUE)
+      ->set('cron_last_run', 0)
+      ->set('scheduled_assistants', [['agent_id' => 'audit_drafter', 'enabled' => 1, 'prompt' => 'Review one audit finding.']])
+      ->set('cron_uid', 0)
+      ->save();
+
+    $original_user = $GLOBALS['user'];
+    $result = ai_agents_maintenance_run_scheduled_jobs();
+    $this->assertIdentical($result, ['ran' => 0, 'failed' => 1], 'Missing service account stops scheduled work.');
+    config_set('ai_agents_maintenance.settings', 'cron_uid', 1);
+    $this->assertIdentical(ai_agents_maintenance_run_scheduled_jobs(), ['ran' => 0, 'failed' => 1], 'Scheduled work cannot run as User 1.');
+    config_set('ai_agents_maintenance.settings', 'cron_uid', $account->uid);
+    ai_agents_maintenance_cron();
+    $this->assertIdentical($GLOBALS['user'], $original_user, 'Service account does not persist beyond cron.');
+
+    $proposal = db_select('ai_content_audit_candidate', 'c')
+      ->fields('c')
+      ->condition('nid', $node->nid)
+      ->condition('task_type', 'edit_proposed')
+      ->execute()
+      ->fetchAssoc();
+    $this->assertTrue((bool) $proposal, 'Cron staged a proposal in the Audit queue.');
+    if (!$proposal) {
+      return;
+    }
+    $this->assertEqual($proposal['status'], 'pending');
+    $this->assertEqual((int) config_get('ai_agents_maintenance.settings', 'cron_last_run'), REQUEST_TIME);
+    $live = node_load($node->nid, NULL, TRUE);
+    $this->assertEqual($live->vid, $node->vid);
+    $this->assertIdentical($live->body, $body);
+    $this->assertEqual($live->status, NODE_PUBLISHED);
+    $draft_vid = (int) db_query('SELECT MAX(vid) FROM {node_revision} WHERE nid = :nid', [':nid' => $node->nid])->fetchField();
+    $this->assertTrue($draft_vid > $live->vid);
+    $draft = node_load($node->nid, $draft_vid, TRUE);
+    $items = field_get_items('node', $draft, 'body');
+    $this->assertEqual($items[0]['value'], 'Updated fixture details.');
+  }
+
+  /**
+   * Stored review state controls execution even when the caller supplies data.
+   */
+  public function testQueueApprovalBoundary() {
+    $result = ai_agents_maintenance_execute_propose_change([
+      'task_type' => 'recommendation',
+      'after_value' => 'Review a test page',
+      'reason' => 'Test approval flow',
+    ]);
+    $this->assertEqual($result['status'], 'queued');
+    $items = ai_agents_maintenance_get_queue_items(1, 'pending');
+    $item = reset($items);
+    $qid = (int) $item['qid'];
+
+    $item['status'] = 'approved';
+    $this->assertFalse(ai_agents_maintenance_apply_queue_item($item), 'Caller-supplied approval cannot apply a pending row.');
+    $this->assertEqual(ai_agents_maintenance_update_queue_status([$qid], 'approved'), 0, 'An identified reviewer is required.');
+    $this->assertEqual(ai_agents_maintenance_update_queue_status([$qid], 'approved', 1), 1);
+    $item['task_type'] = 'invalid';
+    $this->assertTrue(ai_agents_maintenance_apply_queue_item($item), 'The approved stored row supplies the execution payload.');
+    $this->assertFalse(ai_agents_maintenance_apply_queue_item($item), 'An applied item cannot be applied again.');
+    $this->assertEqual(ai_agents_maintenance_update_queue_status([$qid], 'rejected'), 0, 'Review cannot reject an applied item.');
+  }
+
+  /**
+   * Settings can save direct agents and retain existing assistant schedules.
+   */
+  public function testScheduledJobSettings() {
+    module_load_include('inc', 'ai_agents_maintenance', 'includes/ai_agents_maintenance.admin');
+    ai_agents_save_agents(['audit_drafter' => ['label' => 'Audit drafter']]);
+    $legacy_job = ['assistant_id' => 'legacy_assistant', 'enabled' => 0, 'prompt' => 'Review open proposals.'];
+    config_set('ai_agents_maintenance.settings', 'scheduled_assistants', [$legacy_job]);
+
+    $form_state = [];
+    $form = ai_agents_maintenance_settings_form([], $form_state);
+    $this->assertEqual($form['assistants'][0]['target']['#default_value'], 'assistant:legacy_assistant');
+    $this->assertTrue(isset($form['assistants'][0]['target']['#options']['agent:audit_drafter']));
+    $this->assertFalse(isset($form['cron']['cron_uid_select']['#options'][1]));
+    $form_state['values'] = [
+      'cron_enabled' => 1,
+      'cron_interval' => 86400,
+      'apply_batch_size' => 5,
+      'cron_uid_select' => 0,
+    ];
+    ai_agents_maintenance_settings_form_validate($form, $form_state);
+    $this->assertFalse((bool) form_get_errors(), 'Settings with no jobs can save without an account.');
+    ai_agents_maintenance_settings_form_submit($form, $form_state);
+    $this->assertIdentical(config_get('ai_agents_maintenance.settings', 'cron_uid'), 0);
+    $account = $this->backdropCreateUser();
+    $form_state['values']['cron_uid'] = $account->uid;
+    $form_state['values']['assistants'] = [
+      ['target' => 'assistant:legacy_assistant', 'enabled' => 0, 'prompt' => 'Review open proposals.'],
+      ['target' => 'agent:audit_drafter', 'enabled' => 1, 'prompt' => ' Review one finding. '],
+    ];
+    ai_agents_maintenance_settings_form_validate($form, $form_state);
+    $this->assertFalse((bool) form_get_errors(), 'A dedicated active account can schedule a job.');
+    ai_agents_maintenance_settings_form_submit($form, $form_state);
+    $this->assertEqual((int) config_get('ai_agents_maintenance.settings', 'cron_uid'), $account->uid);
+    $this->assertIdentical(config_get('ai_agents_maintenance.settings', 'scheduled_assistants'), [
+      $legacy_job,
+      ['agent_id' => 'audit_drafter', 'enabled' => 1, 'prompt' => 'Review one finding.'],
+    ]);
+  }
+
+}

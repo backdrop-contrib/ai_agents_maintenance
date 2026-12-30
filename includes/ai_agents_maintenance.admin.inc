@@ -14,8 +14,14 @@ function ai_agents_maintenance_dashboard_form($form, &$form_state) {
   $recent = ai_agents_maintenance_recent_items(10);
 
   $form['intro'] = [
-    '#markup' => '<p>' . t('Cron scans for small cleanup tasks, queues proposals, and applies only approved items.') . '</p>',
+    '#markup' => '<p>' . t('Run scheduled agents to create proposals. Review general maintenance proposals on the Queue tab.') . '</p>',
   ];
+
+  if (module_exists('ai_content_audit') && user_access('administer ai content audit')) {
+    $form['audit'] = [
+      '#markup' => '<p>' . t('For audit findings and suggested revisions, open the <a href="@url">AI Content Audit action queue</a>.', ['@url' => url('admin/config/ai/content-audit/queue')]) . '</p>',
+    ];
+  }
 
   $form['counts'] = [
     '#theme' => 'table',
@@ -32,8 +38,13 @@ function ai_agents_maintenance_dashboard_form($form, &$form_state) {
   $form['actions'] = ['#type' => 'actions'];
   $form['actions']['scan_now'] = [
     '#type' => 'submit',
-    '#value' => t('Scan now'),
+    '#value' => t('Scan for missing image alt text'),
     '#op' => 'scan',
+  ];
+  $form['actions']['run_scheduled'] = [
+    '#type' => 'submit',
+    '#value' => t('Run scheduled jobs now'),
+    '#op' => 'run_scheduled',
   ];
   $form['actions']['apply_now'] = [
     '#type' => 'submit',
@@ -75,6 +86,18 @@ function ai_agents_maintenance_dashboard_form_submit($form, &$form_state) {
   if ($op === 'scan') {
     $result = ai_agents_maintenance_scan_alt_candidates($scan_limit);
     backdrop_set_message(t('Queued @queued candidate(s).', ['@queued' => !empty($result['queued']) ? $result['queued'] : 0]));
+  }
+  elseif ($op === 'run_scheduled') {
+    $jobs = ai_agents_maintenance_run_scheduled_jobs();
+    if (!empty($jobs['busy'])) {
+      backdrop_set_message(t('Scheduled jobs are already running.'), 'warning');
+    }
+    else {
+      backdrop_set_message(t('Completed @ran scheduled job(s). @failed failed. See the recent log messages for errors.', [
+        '@ran' => $jobs['ran'],
+        '@failed' => $jobs['failed'],
+      ]), $jobs['failed'] ? 'warning' : 'status');
+    }
   }
   elseif ($op === 'apply') {
     $applied = ai_agents_maintenance_apply_approved_items($apply_limit);
@@ -203,36 +226,17 @@ function ai_agents_maintenance_queue_form_submit($form, &$form_state) {
     return;
   }
 
-  if ($op === 'approve') {
-    ai_agents_maintenance_update_queue_status($selected, 'approved', $GLOBALS['user']->uid);
-    backdrop_set_message(t('Approved @count item(s).', ['@count' => count($selected)]));
+  if ($op === 'approve' || $op === 'approve_apply') {
+    $approved = ai_agents_maintenance_update_queue_status($selected, 'approved', $GLOBALS['user']->uid);
+    backdrop_set_message(t('Approved @count item(s).', ['@count' => $approved]));
   }
-  elseif ($op === 'approve_apply') {
-    ai_agents_maintenance_update_queue_status($selected, 'approved', $GLOBALS['user']->uid);
-    $applied = 0;
-    foreach (ai_agents_maintenance_get_queue_items(100) as $item) {
-      if (in_array((int) $item['qid'], $selected, TRUE)) {
-        if (ai_agents_maintenance_apply_queue_item($item)) {
-          $applied++;
-        }
-      }
-    }
-    backdrop_set_message(t('Approved and applied @count item(s).', ['@count' => $applied]));
-  }
-  elseif ($op === 'reject') {
-    ai_agents_maintenance_update_queue_status($selected, 'rejected');
-    backdrop_set_message(t('Rejected @count item(s).', ['@count' => count($selected)]));
-  }
-  elseif ($op === 'apply') {
-    $applied = 0;
-    foreach (ai_agents_maintenance_get_queue_items(100) as $item) {
-      if (in_array((int) $item['qid'], $selected, TRUE) && $item['status'] === 'approved') {
-        if (ai_agents_maintenance_apply_queue_item($item)) {
-          $applied++;
-        }
-      }
-    }
+  if ($op === 'approve_apply' || $op === 'apply') {
+    $applied = ai_agents_maintenance_apply_approved_items(count($selected), $selected);
     backdrop_set_message(t('Applied @count approved item(s).', ['@count' => $applied]));
+  }
+  if ($op === 'reject') {
+    $rejected = ai_agents_maintenance_update_queue_status($selected, 'rejected');
+    backdrop_set_message(t('Rejected @count item(s).', ['@count' => $rejected]));
   }
 
   $form_state['redirect'] = 'admin/config/ai/ai-agents/maintenance/queue';
@@ -335,7 +339,7 @@ function ai_agents_maintenance_settings_form($form, &$form_state) {
   $form['cron']['cron_enabled'] = [
     '#type' => 'checkbox',
     '#title' => t('Enable automatic cron scanning'),
-    '#description' => t('When disabled, assistants only run manually via the dashboard.'),
+    '#description' => t('When disabled, use Run scheduled jobs now on the dashboard to run enabled jobs manually.'),
     '#default_value' => $config->get('cron_enabled') !== NULL ? $config->get('cron_enabled') : 1,
   ];
   $form['cron']['cron_interval'] = [
@@ -362,20 +366,19 @@ function ai_agents_maintenance_settings_form($form, &$form_state) {
       '#type' => 'help',
       '#markup' => '<div class="messages warning" style="margin: 0.5em 0 1em 0;">'
         . '<strong>' . t('Security advisory: Principle of Least Privilege') . '</strong><br />'
-        . t('Unattended cron runs currently default to User 1 (superuser), granting unrestricted access to all site content and administrative configuration. To harden site security against accidental drift or unintended edits, select or create a dedicated service account holding only the permissions required for maintenance.')
+        . t('Select a dedicated active service account with only the permissions its tools require. Scheduled jobs skip execution when the account is missing, inactive, or User 1.')
         . '</div>',
     ];
   }
 
   $user_options = [
-    0 => t('— Default (User 1: Superuser) —'),
+    0 => t('— Select a service account —'),
   ];
-  $accounts = db_query('SELECT uid, name FROM {users} WHERE status = 1 AND uid > 0 ORDER BY uid ASC LIMIT 50')->fetchAllKeyed(0, 1);
+  $accounts = db_query('SELECT uid, name FROM {users} WHERE status = 1 AND uid > 1 ORDER BY uid ASC LIMIT 50')->fetchAllKeyed(0, 1);
   foreach ($accounts as $uid => $name) {
     $u = user_load($uid);
-    $is_super = ($uid == 1);
     $has_maint = user_access('administer ai maintenance', $u);
-    $label = $is_super ? t('User 1: @name (Superuser)', ['@name' => $name]) : t('UID @uid: @name (@perm)', [
+    $label = t('UID @uid: @name (@perm)', [
       '@uid' => $uid,
       '@name' => $name,
       '@perm' => $has_maint ? t('Maintenance Admin') : t('Standard User'),
@@ -388,13 +391,13 @@ function ai_agents_maintenance_settings_form($form, &$form_state) {
     '#title' => t('Cron service account'),
     '#options' => $user_options,
     '#default_value' => isset($user_options[$cron_uid]) ? $cron_uid : 0,
-    '#description' => t('Select an active account with maintenance permissions, or specify a custom UID below.'),
+    '#description' => t('Select an active account with the permissions required by the scheduled tools, or specify a custom UID below.'),
   ];
   $form['cron']['cron_uid'] = [
     '#type' => 'textfield',
     '#title' => t('Custom service account UID'),
     '#description' => t('Specify a custom UID to impersonate. Overrides dropdown selection if entered.'),
-    '#default_value' => $cron_uid ? $cron_uid : '',
+    '#default_value' => $cron_uid > 1 && !isset($user_options[$cron_uid]) ? $cron_uid : '',
     '#size' => 10,
     '#element_validate' => ['element_validate_integer_positive'],
   ];
@@ -426,61 +429,69 @@ function ai_agents_maintenance_settings_form($form, &$form_state) {
 
   $form['assistants'] = [
     '#type' => 'fieldset',
-    '#title' => t('Scheduled assistants'),
-    '#description' => t('Each assistant runs on cron and can use the maintenance_propose_change tool (enable it on the backing agents) to write proposals into the maintenance queue. Configure assistants at <a href="@url">admin/config/ai/ai-assistants</a>.', ['@url' => url('admin/config/ai/ai-assistants')]),
+    '#title' => t('Scheduled jobs'),
+    '#description' => t('Choose an agent or assistant to run and give it a trigger prompt. Use a dedicated audit agent with the audit_list_findings, audit_get_node_content, and audit_propose_edit tools to stage proposed edits in the AI Content Audit action queue. Use maintenance_propose_change for general maintenance proposals.'),
     '#tree' => TRUE,
   ];
 
-  if (!module_exists('ai_assistants')) {
-    $form['assistants']['missing'] = [
-      '#markup' => '<p>' . t('<strong>ai_assistants</strong> module is not enabled.') . '</p>',
-    ];
+  $target_options = ['' => t('— Select agent or assistant —')];
+  if (module_exists('ai_assistants')) {
+    foreach (ai_assistants_options() as $id => $label) {
+      $target_options['assistant:' . $id] = t('Assistant · @label', ['@label' => $label]);
+    }
   }
-  else {
-    $assistant_options = ['' => t('— Select assistant —')] + ai_assistants_options();
-    $scheduled = $config->get('scheduled_assistants') ?: [];
+  foreach (ai_agents_list_agent_options() as $id => $label) {
+    $target_options['agent:' . $id] = t('Agent · @label', ['@label' => $label]);
+  }
 
-    // Always show at least 3 rows, or one more than currently saved.
-    $count = max(3, count($scheduled) + 1);
-    if (!empty($form_state['assistant_count'])) {
-      $count = $form_state['assistant_count'];
+  $scheduled = $config->get('scheduled_assistants') ?: [];
+  $count = !empty($form_state['assistant_count']) ? $form_state['assistant_count'] : max(3, count($scheduled) + 1);
+  for ($i = 0; $i < $count; $i++) {
+    $entry = $scheduled[$i] ?? [];
+    $target = '';
+    if (!empty($entry['assistant_id'])) {
+      $target = 'assistant:' . $entry['assistant_id'];
+    }
+    elseif (!empty($entry['agent_id'])) {
+      $target = 'agent:' . $entry['agent_id'];
+    }
+    $row_options = $target_options;
+    if ($target !== '' && !isset($row_options[$target])) {
+      $row_options[$target] = t('Unavailable · @target', ['@target' => $target]);
     }
 
-    for ($i = 0; $i < $count; $i++) {
-      $entry = isset($scheduled[$i]) ? $scheduled[$i] : [];
-      $form['assistants'][$i] = [
-        '#type' => 'fieldset',
-        '#title' => t('Assistant @n', ['@n' => $i + 1]),
-        '#collapsible' => TRUE,
-        '#collapsed' => empty($entry['assistant_id']),
-      ];
-      $form['assistants'][$i]['enabled'] = [
-        '#type' => 'checkbox',
-        '#title' => t('Enabled'),
-        '#default_value' => isset($entry['enabled']) ? $entry['enabled'] : 0,
-      ];
-      $form['assistants'][$i]['assistant_id'] = [
-        '#type' => 'select',
-        '#title' => t('Assistant'),
-        '#options' => $assistant_options,
-        '#default_value' => isset($entry['assistant_id']) ? $entry['assistant_id'] : '',
-      ];
-      $form['assistants'][$i]['prompt'] = [
-        '#type' => 'textarea',
-        '#title' => t('Trigger prompt'),
-        '#description' => t('Sent to the assistant on each cron run. Should instruct it to scan and queue proposals.'),
-        '#default_value' => isset($entry['prompt']) ? $entry['prompt'] : '',
-        '#rows' => 3,
-      ];
-    }
-
-    $form['add_another'] = [
-      '#type' => 'submit',
-      '#value' => t('Add another assistant'),
-      '#submit' => ['ai_agents_maintenance_settings_add_another'],
-      '#limit_validation_errors' => [],
+    $form['assistants'][$i] = [
+      '#type' => 'fieldset',
+      '#title' => t('Job @n', ['@n' => $i + 1]),
+      '#collapsible' => TRUE,
+      '#collapsed' => $target === '',
+    ];
+    $form['assistants'][$i]['enabled'] = [
+      '#type' => 'checkbox',
+      '#title' => t('Enabled'),
+      '#default_value' => $entry['enabled'] ?? 0,
+    ];
+    $form['assistants'][$i]['target'] = [
+      '#type' => 'select',
+      '#title' => t('Agent or assistant'),
+      '#options' => $row_options,
+      '#default_value' => $target,
+    ];
+    $form['assistants'][$i]['prompt'] = [
+      '#type' => 'textarea',
+      '#title' => t('Trigger prompt'),
+      '#description' => t('Sent on each scheduled run. Describe what to inspect, when to propose a change, and how many items to review.'),
+      '#default_value' => $entry['prompt'] ?? '',
+      '#rows' => 3,
     ];
   }
+
+  $form['add_another'] = [
+    '#type' => 'submit',
+    '#value' => t('Add another job'),
+    '#submit' => ['ai_agents_maintenance_settings_add_another'],
+    '#limit_validation_errors' => [],
+  ];
 
   $form['actions'] = ['#type' => 'actions'];
   $form['actions']['submit'] = [
@@ -492,12 +503,31 @@ function ai_agents_maintenance_settings_form($form, &$form_state) {
 }
 
 /**
- * Add another assistant row.
+ * Add another scheduled job row.
  */
 function ai_agents_maintenance_settings_add_another($form, &$form_state) {
   $current = !empty($form_state['assistant_count']) ? $form_state['assistant_count'] : max(3, count($form_state['values']['assistants'] ?? []) + 1);
   $form_state['assistant_count'] = $current + 1;
   $form_state['rebuild'] = TRUE;
+}
+
+/**
+ * Settings form validation.
+ */
+function ai_agents_maintenance_settings_form_validate($form, &$form_state) {
+  $values = $form_state['values'];
+  $uid = (int) (!empty($values['cron_uid']) ? $values['cron_uid'] : ($values['cron_uid_select'] ?? 0));
+  $has_enabled_job = FALSE;
+  foreach (($values['assistants'] ?? []) as $entry) {
+    if (!empty($entry['enabled']) && !empty($entry['target'])) {
+      $has_enabled_job = TRUE;
+      break;
+    }
+  }
+  if (($uid || $has_enabled_job) && !ai_agents_maintenance_service_account($uid)) {
+    form_set_error(!empty($values['cron_uid']) ? 'cron_uid' : 'cron_uid_select', t('Select a dedicated active service account other than User 1.'));
+  }
+  $form_state['maintenance_cron_uid'] = $uid;
 }
 
 /**
@@ -509,22 +539,19 @@ function ai_agents_maintenance_settings_form_submit($form, &$form_state) {
   $config->set('cron_interval', (int) $form_state['values']['cron_interval']);
   $config->set('apply_batch_size', (int) $form_state['values']['apply_batch_size']);
 
-  $cron_uid_select = isset($form_state['values']['cron_uid_select']) ? (int) $form_state['values']['cron_uid_select'] : 0;
-  $cron_uid_custom = isset($form_state['values']['cron_uid']) ? (int) $form_state['values']['cron_uid'] : 0;
-  $cron_uid = $cron_uid_custom > 0 ? $cron_uid_custom : $cron_uid_select;
-  $config->set('cron_uid', $cron_uid > 0 ? $cron_uid : 0);
+  $config->set('cron_uid', $form_state['maintenance_cron_uid'] ?? 0);
 
   $scheduled = [];
-  if (!empty($form_state['values']['assistants']) && is_array($form_state['values']['assistants'])) {
-    foreach ($form_state['values']['assistants'] as $entry) {
-      if (!empty($entry['assistant_id'])) {
-        $scheduled[] = [
-          'assistant_id' => $entry['assistant_id'],
-          'enabled' => !empty($entry['enabled']) ? 1 : 0,
-          'prompt' => trim($entry['prompt']),
-        ];
-      }
+  foreach (($form_state['values']['assistants'] ?? []) as $entry) {
+    $target = explode(':', $entry['target'] ?? '', 2);
+    if (count($target) !== 2 || $target[1] === '' || !in_array($target[0], ['agent', 'assistant'], TRUE)) {
+      continue;
     }
+    $scheduled[] = [
+      $target[0] . '_id' => $target[1],
+      'enabled' => !empty($entry['enabled']) ? 1 : 0,
+      'prompt' => trim($entry['prompt'] ?? ''),
+    ];
   }
   $config->set('scheduled_assistants', $scheduled);
   $config->save();

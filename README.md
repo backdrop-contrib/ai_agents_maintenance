@@ -3,8 +3,10 @@
 Schedule AI assistants to look for site cleanup tasks, such as missing image
 alt text. Review their proposals in a queue before applying approved changes.
 
-Scheduled assistants use `maintenance_propose_change` to queue proposals.
-The maintenance queue requires administrator approval before it applies a change.
+Scheduled agents or assistants can use the `maintenance_propose_change` tool
+to queue general maintenance work. An administrator decides which queued
+changes to apply. A dedicated audit agent can instead stage a forward draft
+for review in AI Content Audit.
 
 ## Requirements
 
@@ -22,13 +24,36 @@ The maintenance queue requires administrator approval before it applies a change
 
 1. Enable the module.
 2. Go to **Administration > Configuration > AI > AI Agents > AI Maintenance**.
-3. In **Settings**, select a dedicated cron service account and configure
-   scheduling. Enable each assistant you want to run and set its trigger prompt.
+3. Select an active service account. Add an agent or assistant under
+   **Scheduled jobs** and set its trigger prompt. Enable cron to run it
+   periodically, or use **Run scheduled jobs now** on the dashboard.
 4. On each backing agent used by a scheduled assistant
    (**admin/config/ai/ai-agents**), enable the `maintenance_propose_change`
    and `maintenance_list_proposals` tools so the agent can queue proposals.
 5. Review queued items on the **Queue** tab, approve or reject them, and apply
    approved changes (cron also applies a batch of approved items per run).
+
+## Suggest edits from AI Content Audit
+
+1. Enable [AI Content Audit](https://github.com/backdrop-contrib/ai_content_audit)
+   and [Draft Workflow](https://github.com/backdrop-contrib/draft_workflow).
+   Enable draft revisions for the content types the agent will work on.
+2. In AI Agents, create a dedicated agent with a tool-capable model and
+   enable `audit_list_findings`, `audit_get_node_content`, and
+   `audit_propose_edit`. These are the only tools this job needs.
+3. Give the service account `propose ai content audit drafts`, content access,
+   permission to edit the target content, and `create draft revisions`.
+   Give human reviewers the separate Audit and Draft Workflow permissions
+   needed to review and publish changes.
+4. Add the agent under **Scheduled jobs**. Start with a prompt such as
+   “List up to three findings with the refresh recommendation. Read each
+   current revision before proposing an edit. Draft only changes supported
+   by the evidence. Skip pages where draft creation is unavailable or where
+   you need someone to verify a fact.”
+5. Complete a Content Audit scan, then run the scheduled job. Open the
+   **AI Content Audit action queue** to review its proposals. Use Draft
+   Workflow's revision editor to make manual changes. The public version
+   stays as-is until a reviewer activates a revision.
 
 ## Documentation
 
@@ -75,13 +100,20 @@ Registered task types are automatically added to the `maintenance_propose_change
 
 ## Security & Service Accounts
 
-Unattended cron processes run in the anonymous session context. To allow scheduled assistants and agents to read site content and propose changes, the module temporarily switches execution context to a configured service account.
-
-To adhere to the **Principle of Least Privilege**, configure a dedicated service account with only the necessary permissions (`administer ai maintenance`, plus required content view/edit permissions) rather than defaulting to User 1 (superuser).
+Scheduled jobs run as the configured service account. Jobs skip execution and
+log a warning when the account is missing, inactive, or set to User 1. Create
+a dedicated account with only the permissions its enabled tools require.
+General maintenance proposal tools require `administer ai maintenance`. For
+audit suggestions, use the narrower permissions above.
 
 ## Automated Testing
 
-To run the verification test suite from the Backdrop root directory:
+To run the isolated scheduled-audit workflow test, enable Testing and run
+**AI Agents Maintenance → Scheduled audit draft proposals**. This test uses
+a deterministic provider and requires AI Content Audit and Draft Workflow.
+
+An additional maintenance queue check can run from the Backdrop root on a
+disposable test site:
 
 ```bash
 php modules/contrib/ai_agents_maintenance/tests/test_maintenance.php

@@ -184,69 +184,105 @@ function ai_agents_maintenance_cron() {
     return;
   }
 
-  $apply_limit = (int) ($config->get('apply_batch_size') ?: 5);
-  $queued = 0;
-
-  // Run each configured assistant or agent.
-  $scheduled = $config->get('scheduled_assistants');
-  if (!empty($scheduled) && is_array($scheduled)) {
-    global $user;
-    $original_user = $user;
-    $session_state = backdrop_save_session();
-    backdrop_save_session(FALSE);
-    $cron_uid = (int) ($config->get('cron_uid') ?: 1);
-    if ($cron_uid === 1) {
-      watchdog('ai_agents_maintenance', 'Cron running with superuser (UID 1). To adhere to least-privilege security standards, configure a dedicated service account in AI Maintenance settings.', [], WATCHDOG_NOTICE);
-    }
-    $user = user_load($cron_uid) ?: user_load(1);
-
-    try {
-      foreach ($scheduled as $entry) {
-        $assistant_id = !empty($entry['assistant_id']) ? $entry['assistant_id'] : '';
-        $agent_id = !empty($entry['agent_id']) ? $entry['agent_id'] : '';
-        if (empty($entry['enabled']) || (empty($assistant_id) && empty($agent_id))) {
-          continue;
-        }
-        try {
-          $prompt = !empty($entry['prompt']) ? $entry['prompt'] : 'Run your maintenance scan now and queue any proposals with the maintenance_propose_change tool.';
-          $result = NULL;
-
-          if (!empty($assistant_id) && module_exists('ai_assistants')) {
-            $result = ai_assistants_send($assistant_id, $prompt);
-          }
-          elseif (!empty($agent_id) && module_exists('ai_agents')) {
-            $result = ai_agents_run($agent_id, $prompt);
-          }
-
-          if (!empty($result['error'])) {
-            watchdog('ai_agents_maintenance', 'Scheduled task @id error: @err', ['@id' => ($assistant_id ?: $agent_id), '@err' => $result['error']], WATCHDOG_WARNING);
-          }
-          elseif (!empty($result['status']) && $result['status'] === 'needs_approval') {
-            // A backing agent hit a write tool that pauses for live approval.
-            watchdog('ai_agents_maintenance', 'Scheduled task @id paused for tool approval during cron; give its agents the maintenance_propose_change tool instead of direct write tools.', ['@id' => ($assistant_id ?: $agent_id)], WATCHDOG_WARNING);
-          }
-          else {
-            $queued++;
-          }
-        }
-        catch (Exception $e) {
-          watchdog('ai_agents_maintenance', 'Scheduled task @id threw an exception during cron: @msg', ['@id' => ($assistant_id ?: $agent_id), '@msg' => $e->getMessage()], WATCHDOG_ERROR);
-        }
-      }
-    }
-    finally {
-      $user = $original_user;
-      backdrop_save_session($session_state);
-    }
+  $jobs = ai_agents_maintenance_run_scheduled_jobs();
+  if (!empty($jobs['busy'])) {
+    return;
   }
-
-  $applied = ai_agents_maintenance_apply_approved_items($apply_limit);
+  $applied = ai_agents_maintenance_apply_approved_items((int) ($config->get('apply_batch_size') ?: 5));
   $config->set('cron_last_run', REQUEST_TIME)->save();
 
-  watchdog('ai_agents_maintenance', 'Cron: ran @queued maintenance task(s), applied @applied item(s).', [
-    '@queued' => $queued,
+  watchdog('ai_agents_maintenance', 'Cron: ran @ran maintenance job(s), @failed failed, applied @applied approved item(s).', [
+    '@ran' => $jobs['ran'],
+    '@failed' => $jobs['failed'],
     '@applied' => $applied,
   ]);
+}
+
+/**
+ * Runs configured assistants and agents without approving their tool calls.
+ *
+ * The service account's permissions apply to tool dispatch. This runner can
+ * stage audit proposals, while audit reviewers approve changes separately.
+ */
+function ai_agents_maintenance_run_scheduled_jobs() {
+  $summary = ['ran' => 0, 'failed' => 0];
+  $config = config('ai_agents_maintenance.settings');
+  $jobs = array_filter((array) $config->get('scheduled_assistants'), function ($entry) {
+    return !empty($entry['enabled']) && (!empty($entry['assistant_id']) || !empty($entry['agent_id']));
+  });
+  if (!$jobs) {
+    return $summary;
+  }
+
+  $cron_uid = (int) $config->get('cron_uid');
+  $account = ai_agents_maintenance_service_account($cron_uid);
+  if (!$account) {
+    watchdog('ai_agents_maintenance', 'Scheduled jobs skipped because no dedicated active service account is configured.', [], WATCHDOG_WARNING);
+    $summary['failed'] = count($jobs);
+    return $summary;
+  }
+
+  $lock = 'ai_agents_maintenance_scheduled_jobs';
+  if (!lock_acquire($lock, 900.0)) {
+    $summary['busy'] = TRUE;
+    return $summary;
+  }
+
+  global $user;
+  $original_user = $user;
+  $session_state = backdrop_save_session();
+  backdrop_save_session(FALSE);
+  $user = $account;
+
+  try {
+    foreach ($jobs as $entry) {
+      $assistant_id = !empty($entry['assistant_id']) ? $entry['assistant_id'] : '';
+      $agent_id = !empty($entry['agent_id']) ? $entry['agent_id'] : '';
+      $label = $assistant_id ?: $agent_id;
+      $prompt = !empty($entry['prompt']) ? $entry['prompt'] : 'Review your maintenance scope now. Use your enabled proposal tools to stage recommended changes for a human reviewer.';
+      try {
+        if ($assistant_id && module_exists('ai_assistants')) {
+          $result = ai_assistants_send($assistant_id, $prompt);
+        }
+        elseif ($agent_id) {
+          $result = ai_agents_run($agent_id, $prompt);
+        }
+        else {
+          $result = ['error' => 'AI Assistants is disabled.'];
+        }
+
+        if (!empty($result['error'])) {
+          throw new RuntimeException($result['error']);
+        }
+        if (($result['status'] ?? '') === 'needs_approval') {
+          throw new RuntimeException('The job paused for tool approval. Configure the agent to read findings and stage proposals without direct write tools.');
+        }
+        $summary['ran']++;
+      }
+      catch (Throwable $e) {
+        $summary['failed']++;
+        watchdog('ai_agents_maintenance', 'Scheduled job @id did not complete: @message', [
+          '@id' => $label,
+          '@message' => $e->getMessage(),
+        ], WATCHDOG_WARNING);
+      }
+    }
+  }
+  finally {
+    $user = $original_user;
+    backdrop_save_session($session_state);
+    lock_release($lock);
+  }
+
+  return $summary;
+}
+
+/**
+ * Loads an active scheduled-job account other than the built-in superuser.
+ */
+function ai_agents_maintenance_service_account($uid) {
+  $account = (int) $uid > 1 ? user_load((int) $uid) : FALSE;
+  return $account && !empty($account->status) ? $account : FALSE;
 }
 
 /**
@@ -671,10 +707,13 @@ function ai_agents_maintenance_queue_insert(array $values) {
  * @param string|array $status
  *   Single status string or array of status strings.
  *
+ * @param array $qids
+ *   Restrict results to the selected queue item IDs.
+ *
  * @return array
  *   Queue rows keyed by qid.
  */
-function ai_agents_maintenance_get_queue_items($limit = 50, $status = '') {
+function ai_agents_maintenance_get_queue_items($limit = 50, $status = '', array $qids = []) {
   $query = db_select('ai_agents_maintenance_queue', 'q')
     ->fields('q')
     ->orderBy('created', 'DESC')
@@ -686,6 +725,9 @@ function ai_agents_maintenance_get_queue_items($limit = 50, $status = '') {
     else {
       $query->condition('status', $status);
     }
+  }
+  if ($qids) {
+    $query->condition('qid', $qids, 'IN');
   }
   return $query->execute()->fetchAllAssoc('qid', PDO::FETCH_ASSOC);
 }
@@ -716,34 +758,51 @@ function ai_agents_maintenance_recent_items($limit = 20) {
 /**
  * Mark queue rows with a new status.
  */
-function ai_agents_maintenance_update_queue_status(array $qids, $status, $user_id = 0, $error_message = '') {
-  if (empty($qids)) {
+function ai_agents_maintenance_update_queue_status(array $qids, $status, $user_id = 0) {
+  if ($status === 'approved' && $user_id > 0) {
+    $allowed = ['pending', 'failed'];
+  }
+  elseif ($status === 'rejected') {
+    $allowed = ['pending', 'approved', 'failed'];
+  }
+  else {
     return 0;
   }
 
-  // Build the full field set before the single fields() call —
-  // UpdateQuery::fields() replaces the field array, it does not merge, so
-  // chaining a second call silently drops the status change.
   $fields = [
-    'status'        => $status,
-    'updated'       => REQUEST_TIME,
-    'error_message' => $status === 'failed' ? $error_message : '',
-    'approved_by'   => $status === 'approved' ? (int) $user_id : 0,
-    'approved_at'   => $status === 'approved' ? REQUEST_TIME : 0,
-    'applied_at'    => $status === 'applied'  ? REQUEST_TIME : 0,
+    'status' => $status,
+    'updated' => REQUEST_TIME,
+    'error_message' => '',
+    'approved_by' => $status === 'approved' ? (int) $user_id : 0,
+    'approved_at' => $status === 'approved' ? REQUEST_TIME : 0,
+    'applied_at' => 0,
   ];
 
-  return db_update('ai_agents_maintenance_queue')
-    ->fields($fields)
-    ->condition('qid', $qids, 'IN')
-    ->execute();
+  $updated = 0;
+  foreach ($qids as $qid) {
+    $lock = 'ai_agents_maintenance_apply:' . (int) $qid;
+    if (!lock_acquire($lock)) {
+      continue;
+    }
+    try {
+      $updated += db_update('ai_agents_maintenance_queue')
+        ->fields($fields)
+        ->condition('qid', (int) $qid)
+        ->condition('status', $allowed, 'IN')
+        ->execute();
+    }
+    finally {
+      lock_release($lock);
+    }
+  }
+  return $updated;
 }
 
 /**
- * Apply approved queue rows.
+ * Applies approved queue rows, optionally limited to the review selection.
  */
-function ai_agents_maintenance_apply_approved_items($limit = 5) {
-  $items = ai_agents_maintenance_get_queue_items($limit, 'approved');
+function ai_agents_maintenance_apply_approved_items($limit = 5, array $qids = []) {
+  $items = ai_agents_maintenance_get_queue_items($limit, 'approved', $qids);
   $applied = 0;
 
   foreach ($items as $item) {
@@ -756,64 +815,84 @@ function ai_agents_maintenance_apply_approved_items($limit = 5) {
 }
 
 /**
- * Apply one queue row via pluggable task handler.
+ * Applies one stored, approved queue row via its pluggable task handler.
  *
  * @param array $item
- *   Queue row array.
+ *   Queue row array. The stored row, located by qid, supplies execution data.
  *
  * @return bool
- *   TRUE on successful apply, FALSE on failure.
+ *   TRUE on successful apply, FALSE on failure or a non-approved row.
  */
 function ai_agents_maintenance_apply_queue_item(array $item) {
-  if (empty($item['qid'])) {
+  $qid = (int) ($item['qid'] ?? 0);
+  if (!$qid) {
     return FALSE;
   }
 
-  $task_info = ai_agents_maintenance_get_task_info($item['task_type']);
-  if (!$task_info || empty($task_info['apply_callback']) || !is_callable($task_info['apply_callback'])) {
-    ai_agents_maintenance_update_queue_status([(int) $item['qid']], 'failed', 0, 'Unsupported or uncallable task handler for: ' . $item['task_type']);
+  $lock = 'ai_agents_maintenance_apply:' . $qid;
+  if (!lock_acquire($lock, 900.0)) {
     return FALSE;
   }
 
-  $error_message = '';
-  $callback = $task_info['apply_callback'];
   try {
-    $success = call_user_func_array($callback, [&$item, &$error_message]);
-  }
-  catch (Exception $e) {
-    $success = FALSE;
-    $error_message = $e->getMessage();
-  }
+    $item = db_select('ai_agents_maintenance_queue', 'q')
+      ->fields('q')
+      ->condition('qid', $qid)
+      ->condition('status', 'approved')
+      ->condition('approved_by', 0, '>')
+      ->execute()
+      ->fetchAssoc();
+    if (!$item) {
+      return FALSE;
+    }
 
-  if ($success) {
-    db_update('ai_agents_maintenance_queue')
-      ->fields([
-        'status' => 'applied',
-        'updated' => REQUEST_TIME,
-        'applied_at' => REQUEST_TIME,
-        'error_message' => '',
-      ])
-      ->condition('qid', (int) $item['qid'])
-      ->execute();
+    $task_info = ai_agents_maintenance_get_task_info($item['task_type']);
+    $error_message = '';
+    $transaction = db_transaction();
+    try {
+      if (empty($task_info['apply_callback']) || !is_callable($task_info['apply_callback'])) {
+        throw new RuntimeException('Unsupported or uncallable task handler for: ' . $item['task_type']);
+      }
+      $success = $task_info['apply_callback']($item, $error_message);
+      if (!$success) {
+        throw new RuntimeException($error_message !== '' ? $error_message : 'Apply failed.');
+      }
+
+      db_update('ai_agents_maintenance_queue')
+        ->fields([
+          'status' => 'applied',
+          'updated' => REQUEST_TIME,
+          'applied_at' => REQUEST_TIME,
+          'error_message' => '',
+        ])
+        ->condition('qid', $qid)
+        ->execute();
+      unset($transaction);
+    }
+    catch (Throwable $e) {
+      $transaction->rollback();
+      unset($transaction);
+      db_update('ai_agents_maintenance_queue')
+        ->fields([
+          'status' => 'failed',
+          'updated' => REQUEST_TIME,
+          'error_message' => $e->getMessage(),
+        ])
+        ->condition('qid', $qid)
+        ->execute();
+      return FALSE;
+    }
 
     watchdog('ai_agents_maintenance', 'Applied queued maintenance item @qid (@type on @entity_type:@entity_id).', [
-      '@qid' => $item['qid'],
+      '@qid' => $qid,
       '@type' => $item['task_type'],
       '@entity_type' => $item['entity_type'],
       '@entity_id' => $item['entity_id'],
     ]);
     return TRUE;
   }
-  else {
-    db_update('ai_agents_maintenance_queue')
-      ->fields([
-        'status' => 'failed',
-        'updated' => REQUEST_TIME,
-        'error_message' => $error_message !== '' ? $error_message : 'Apply failed.',
-      ])
-      ->condition('qid', (int) $item['qid'])
-      ->execute();
-    return FALSE;
+  finally {
+    lock_release($lock);
   }
 }
 

@@ -1,0 +1,8 @@
+[AIMaintenanceAuditWorkflowTest]
+name = Scheduled audit draft proposals
+description = Verifies that cron can turn an audit finding into an inactive draft, and that queue actions require stored approval.
+group = AI Agents Maintenance
+file = tests/ai_agents_maintenance.test
+dependencies[] = ai_agent_test
+dependencies[] = ai_content_audit
+dependencies[] = draft_workflow
